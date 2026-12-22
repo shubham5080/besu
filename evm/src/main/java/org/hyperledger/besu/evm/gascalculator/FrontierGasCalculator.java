@@ -275,6 +275,11 @@ public class FrontierGasCalculator implements GasCalculator {
   }
 
   @Override
+  public boolean callGasCostIncludesStipend() {
+    return true;
+  }
+
+  @Override
   public long callValueTransferGasCost() {
     return CALL_VALUE_TRANSFER_GAS_COST;
   }

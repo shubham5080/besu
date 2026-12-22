@@ -17,28 +17,42 @@ package org.hyperledger.besu.ethereum.vm;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import org.hyperledger.besu.datatypes.Address;
+import org.hyperledger.besu.datatypes.Hash;
 import org.hyperledger.besu.datatypes.Wei;
+import org.hyperledger.besu.ethereum.core.AddressHelpers;
 import org.hyperledger.besu.ethereum.core.BlockHeader;
 import org.hyperledger.besu.ethereum.core.BlockHeaderTestFixture;
 import org.hyperledger.besu.ethereum.core.ExecutionContextTestFixture;
 import org.hyperledger.besu.ethereum.core.MessageFrameTestFixture;
 import org.hyperledger.besu.ethereum.referencetests.ReferenceTestBlockchain;
 import org.hyperledger.besu.evm.EVM;
+import org.hyperledger.besu.evm.account.Account;
 import org.hyperledger.besu.evm.frame.ExceptionalHaltReason;
 import org.hyperledger.besu.evm.frame.MessageFrame;
 import org.hyperledger.besu.evm.gascalculator.CancunGasCalculator;
+import org.hyperledger.besu.evm.gascalculator.FrontierGasCalculator;
+import org.hyperledger.besu.evm.gascalculator.GasCalculator;
+import org.hyperledger.besu.evm.gascalculator.HomesteadGasCalculator;
+import org.hyperledger.besu.evm.gascalculator.TangerineWhistleGasCalculator;
 import org.hyperledger.besu.evm.operation.AbstractOperation;
+import org.hyperledger.besu.evm.operation.CallCodeOperation;
 import org.hyperledger.besu.evm.operation.CallOperation;
+import org.hyperledger.besu.evm.operation.DelegateCallOperation;
 import org.hyperledger.besu.evm.operation.Operation;
 import org.hyperledger.besu.evm.operation.Operation.OperationResult;
 import org.hyperledger.besu.evm.tracing.OpCodeTracerConfigBuilder;
 import org.hyperledger.besu.evm.tracing.OpCodeTracerConfigBuilder.OpCodeTracerConfig;
 import org.hyperledger.besu.evm.tracing.TraceFrame;
+import org.hyperledger.besu.evm.v2.operation.CallCodeOperationV2;
 import org.hyperledger.besu.evm.v2.operation.CallOperationV2;
+import org.hyperledger.besu.evm.v2.operation.DelegateCallOperationV2;
 import org.hyperledger.besu.evm.worldstate.WorldUpdater;
 
 import java.util.List;
@@ -55,6 +69,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.FieldSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -64,10 +79,15 @@ class DebugOperationTracerTest {
 
   private static final int DEPTH = 4;
   private static final long INITIAL_GAS = 1000L;
+  private static final long CALL_FRAME_GAS = 100_000L;
+  private static final long REQUESTED_CALL_GAS = 1_000L;
+  private static final Address CALLEE = AddressHelpers.ofValue(0x1234);
   private static final Bytes32 WORD_1 = Bytes32.fromHexString("0x" + "aa".repeat(32));
   private static final Bytes32 WORD_2 = Bytes32.fromHexString("0x" + "bb".repeat(32));
 
   @Mock private WorldUpdater worldUpdater;
+  @Mock private Account callee;
+  @Mock private Account caller;
 
   // @Mock private OperationTracer.ExecuteOperation executeOperationAction;
 
@@ -503,6 +523,134 @@ class DebugOperationTracerTest {
                 .build(),
             true);
     assertThat(traceFrame.getGasCost()).isEqualTo(OptionalLong.of(1020L));
+  }
+
+  static List<Operation> preTangerineCalls() {
+    final GasCalculator frontier = new FrontierGasCalculator();
+    final GasCalculator homestead = new HomesteadGasCalculator();
+    return List.of(
+        new CallOperation(frontier),
+        new CallCodeOperation(frontier),
+        new CallOperation(homestead),
+        new CallCodeOperation(homestead),
+        new DelegateCallOperation(homestead));
+  }
+
+  @ParameterizedTest
+  @MethodSource("preTangerineCalls")
+  void preTangerineCallReportsTheOperationCostOnce(final Operation call) {
+    final MessageFrame frame = enteredCallFrame(call, Wei.ZERO);
+    final ExecutedCall executed = executeAndTrace(frame, call, true);
+
+    final long childGas = frame.getMessageFrameStack().getFirst().getRemainingGas();
+    assertThat(frame.getState()).isEqualTo(MessageFrame.State.CODE_SUSPENDED);
+    assertThat(childGas).isEqualTo(REQUESTED_CALL_GAS);
+    // The operation cost already includes the requested gas, so the struct log must not add it
+    // again. Before the fix this reported operation cost + child gas.
+    assertThat(executed.traceFrame().getGasCost())
+        .isEqualTo(OptionalLong.of(executed.result().getGasCost()));
+    assertThat(executed.traceFrame().getGasCost())
+        .isNotEqualTo(OptionalLong.of(executed.result().getGasCost() + childGas));
+  }
+
+  @Test
+  void v2CallsFollowTheSameForwardedGasRule() {
+    assertThat(new CallOperationV2(new FrontierGasCalculator()).callCostIncludesForwardedGas())
+        .isTrue();
+    assertThat(new CallCodeOperationV2(new HomesteadGasCalculator()).callCostIncludesForwardedGas())
+        .isTrue();
+    assertThat(
+            new DelegateCallOperationV2(new HomesteadGasCalculator())
+                .callCostIncludesForwardedGas())
+        .isTrue();
+    assertThat(
+            new CallOperationV2(new TangerineWhistleGasCalculator()).callCostIncludesForwardedGas())
+        .isFalse();
+  }
+
+  @Test
+  void frontierCallMatchesTheReportedStructLogCost() {
+    final Operation call = new CallOperation(new FrontierGasCalculator());
+    final MessageFrame frame = enteredCallFrame(call, Wei.ZERO);
+    final ExecutedCall executed = executeAndTrace(frame, call, true);
+
+    // A zero-value CALL to an existing account that requests 1000 gas, with no memory expansion.
+    // geth reports 1040. Counting the forwarded gas twice reports 2040.
+    assertThat(executed.result().getGasCost()).isEqualTo(40L + REQUESTED_CALL_GAS);
+    assertThat(executed.traceFrame().getGasCost()).isEqualTo(OptionalLong.of(1040L));
+  }
+
+  @Test
+  void preTangerineValueCallDoesNotAddTheStipendAgain() {
+    final Operation call = new CallOperation(new FrontierGasCalculator());
+    final MessageFrame frame = enteredCallFrame(call, Wei.of(1));
+    final ExecutedCall executed = executeAndTrace(frame, call, true);
+
+    final long childGas = frame.getMessageFrameStack().getFirst().getRemainingGas();
+    assertThat(childGas)
+        .isEqualTo(REQUESTED_CALL_GAS + FrontierGasCalculator.ADDITIONAL_CALL_STIPEND);
+    // 40 base + 1000 requested + 9000 value transfer. The 2300 stipend is given to the child
+    // and is not part of the struct-log cost.
+    assertThat(executed.result().getGasCost()).isEqualTo(40L + REQUESTED_CALL_GAS + 9_000L);
+    assertThat(executed.traceFrame().getGasCost())
+        .isEqualTo(OptionalLong.of(executed.result().getGasCost()));
+  }
+
+  @Test
+  void preTangerineCallThatIsNotEnteredReportsTheOperationCostOnce() {
+    final Operation call = new CallOperation(new FrontierGasCalculator());
+    final MessageFrame frame = enteredCallFrame(call, Wei.of(1));
+    when(caller.getBalance()).thenReturn(Wei.ZERO);
+    final ExecutedCall executed = executeAndTrace(frame, call, true);
+
+    assertThat(frame.getState()).isNotEqualTo(MessageFrame.State.CODE_SUSPENDED);
+    assertThat(executed.traceFrame().getGasCost())
+        .isEqualTo(OptionalLong.of(executed.result().getGasCost()));
+  }
+
+  @Test
+  void tangerineWhistleCallStillAddsTheForwardedGas() {
+    final Operation call = new CallOperation(new TangerineWhistleGasCalculator());
+    final MessageFrame frame = enteredCallFrame(call, Wei.ZERO);
+    final ExecutedCall executed = executeAndTrace(frame, call, true);
+
+    final long childGas = frame.getMessageFrameStack().getFirst().getRemainingGas();
+    assertThat(childGas).isEqualTo(REQUESTED_CALL_GAS);
+    assertThat(executed.result().getGasCost()).isEqualTo(700L);
+    assertThat(executed.traceFrame().getGasCost())
+        .isEqualTo(OptionalLong.of(executed.result().getGasCost() + childGas));
+  }
+
+  @Test
+  void streamingTracerDoesNotCountPreTangerineCallGasTwice() {
+    final Operation call = new CallOperation(new FrontierGasCalculator());
+    final MessageFrame frame = enteredCallFrame(call, Wei.ZERO);
+    final long[] streamedGasCost = new long[1];
+    final StreamingDebugOperationTracer tracer =
+        new StreamingDebugOperationTracer(
+            minimalTraceConfig(),
+            true,
+            (pc,
+                opcode,
+                gasRemaining,
+                gasCost,
+                depth,
+                stack,
+                memory,
+                gasRefund,
+                returnData,
+                storage,
+                haltReason,
+                revertReason) -> streamedGasCost[0] = gasCost);
+
+    frame.setCurrentOperation(call);
+    tracer.tracePreExecution(frame);
+    final OperationResult result = call.execute(frame, null);
+    tracer.tracePostExecution(frame, result);
+
+    assertThat(result.getHaltReason()).isNull();
+    assertThat(streamedGasCost[0]).isEqualTo(result.getGasCost());
+    assertThat(streamedGasCost[0]).isEqualTo(40L + REQUESTED_CALL_GAS);
   }
 
   @ParameterizedTest
@@ -954,6 +1102,61 @@ class DebugOperationTracerTest {
     frame.setPC(10);
     return frame;
   }
+
+  private MessageFrame enteredCallFrame(final Operation call, final Wei value) {
+    when(worldUpdater.get(CALLEE)).thenReturn(callee);
+    // A call that is not entered returns before it loads the callee code.
+    lenient().when(callee.getCodeHash()).thenReturn(Hash.EMPTY);
+    // CALLCODE and DELEGATECALL charge the current account, not the callee.
+    when(worldUpdater.get(MessageFrameTestFixture.DEFAULT_ADDRESS)).thenReturn(caller);
+    // The call compares the transfer against this balance even when the value is zero.
+    when(caller.getBalance()).thenReturn(value);
+
+    final MessageFrameTestFixture builder = validMessageFrameBuilder().initialGas(CALL_FRAME_GAS);
+    if (call instanceof DelegateCallOperation) {
+      builder
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.fromBytes(CALLEE.getBytes()))
+          .pushStackItem(UInt256.valueOf(REQUESTED_CALL_GAS));
+    } else {
+      builder
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.ZERO)
+          .pushStackItem(UInt256.fromBytes(value.toBytes()))
+          .pushStackItem(UInt256.fromBytes(CALLEE.getBytes()))
+          .pushStackItem(UInt256.valueOf(REQUESTED_CALL_GAS));
+    }
+    final MessageFrame frame = builder.build();
+    frame.setCurrentOperation(call);
+    frame.setPC(10);
+    return frame;
+  }
+
+  private ExecutedCall executeAndTrace(
+      final MessageFrame frame, final Operation call, final boolean recordChildCallGas) {
+    final DebugOperationTracer tracer =
+        new DebugOperationTracer(minimalTraceConfig(), recordChildCallGas);
+    tracer.tracePreExecution(frame);
+    final OperationResult result = call.execute(frame, null);
+    assertThat(result.getHaltReason()).isNull();
+    tracer.tracePostExecution(frame, result);
+    return new ExecutedCall(result, getOnlyTraceFrame(tracer));
+  }
+
+  private static OpCodeTracerConfig minimalTraceConfig() {
+    return OpCodeTracerConfigBuilder.createFrom(OpCodeTracerConfig.DEFAULT)
+        .traceStorage(false)
+        .traceMemory(false)
+        .traceStack(false)
+        .build();
+  }
+
+  private record ExecutedCall(OperationResult result, TraceFrame traceFrame) {}
 
   private TraceFrame getOnlyTraceFrame(final DebugOperationTracer tracer) {
     Assertions.assertThat(tracer.getTraceFrames()).hasSize(1);

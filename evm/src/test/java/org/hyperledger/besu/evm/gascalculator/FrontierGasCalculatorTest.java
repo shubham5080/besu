@@ -115,4 +115,12 @@ public class FrontierGasCalculatorTest {
   void transactionFloorCostShouldAlwaysBeZero() {
     assertThat(gasCalculator.transactionFloorCost(transaction)).isEqualTo(0L);
   }
+
+  @Test
+  void callCostIncludesForwardedGasUntilTangerineWhistle() {
+    assertThat(new FrontierGasCalculator().callGasCostIncludesStipend()).isTrue();
+    assertThat(new HomesteadGasCalculator().callGasCostIncludesStipend()).isTrue();
+    assertThat(new TangerineWhistleGasCalculator().callGasCostIncludesStipend()).isFalse();
+    assertThat(new CancunGasCalculator().callGasCostIncludesStipend()).isFalse();
+  }
 }

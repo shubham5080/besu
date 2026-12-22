@@ -231,6 +231,18 @@ public interface GasCalculator {
   long getAdditionalCallStipend();
 
   /**
+   * Whether {@link #callOperationStaticGasCost} already includes the gas forwarded to the callee.
+   *
+   * <p>This is true before Tangerine Whistle. From EIP-150 the forwarded gas is charged separately
+   * from the call's own cost, so a struct log has to add it.
+   *
+   * @return {@code true} if the call cost already includes the forwarded gas
+   */
+  default boolean callGasCostIncludesStipend() {
+    return false;
+  }
+
+  /**
    * Returns the amount of gas parent will provide its child CALL.
    *
    * @param frame The current frame

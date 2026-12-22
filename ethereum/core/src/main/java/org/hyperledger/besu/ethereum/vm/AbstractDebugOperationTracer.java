@@ -160,12 +160,27 @@ public abstract class AbstractDebugOperationTracer implements OperationTracer {
       final OperationResult operationResult,
       final MessageFrame frame) {
     long gasCost = operationResult.getGasCost();
-    if (recordChildCallGas
-        && (currentOperation instanceof AbstractCallOperation
-            || currentOperation instanceof AbstractCallOperationV2)) {
+    if (recordChildCallGas && addsForwardedCallGas(currentOperation)) {
       gasCost += frame.getMessageFrameStack().getFirst().getRemainingGas();
     }
     return gasCost;
+  }
+
+  /**
+   * Whether a struct log should add the gas forwarded to the callee.
+   *
+   * <p>Before Tangerine Whistle the call cost already includes that gas, so adding the child gas
+   * counts it twice. From EIP-150 the forwarded gas is charged separately and has to be added. The
+   * value-transfer stipend is not part of the pre-Tangerine call cost.
+   */
+  private static boolean addsForwardedCallGas(final Operation currentOperation) {
+    if (currentOperation instanceof AbstractCallOperation call) {
+      return !call.callCostIncludesForwardedGas();
+    }
+    if (currentOperation instanceof AbstractCallOperationV2 call) {
+      return !call.callCostIncludesForwardedGas();
+    }
+    return false;
   }
 
   /**

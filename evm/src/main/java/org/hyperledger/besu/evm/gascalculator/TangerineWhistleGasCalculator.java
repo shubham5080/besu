@@ -58,6 +58,11 @@ public class TangerineWhistleGasCalculator extends HomesteadGasCalculator {
   }
 
   @Override
+  public boolean callGasCostIncludesStipend() {
+    return false;
+  }
+
+  @Override
   public long callOperationStaticGasCost(
       final MessageFrame frame,
       final long stipend,

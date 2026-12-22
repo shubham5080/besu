@@ -164,6 +164,15 @@ public abstract class AbstractCallOperation extends AbstractOperation {
   public abstract long gasAvailableForChildCall(MessageFrame frame);
 
   /**
+   * Whether this call's operation cost already includes the gas forwarded to the callee.
+   *
+   * @return {@code true} if the forwarded gas is already in the call cost
+   */
+  public boolean callCostIncludesForwardedGas() {
+    return gasCalculator().callGasCostIncludesStipend();
+  }
+
+  /**
    * Returns whether the child message call should be static.
    *
    * @param frame The current message frame
